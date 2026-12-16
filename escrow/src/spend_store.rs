@@ -120,6 +120,12 @@ impl PendingSpend {
 /// Implementations must make `save` durable before returning: once it
 /// returns, the record must survive a process crash. The spend protocol
 /// sends `submit` only after `save` has returned.
+///
+/// The record must also survive the caller: a store on a database has to
+/// write through a connection of its own. If it shares the connection of the
+/// code that calls the client, and that code runs inside a transaction, a
+/// rollback there removes the record of a spend the server may have taken,
+/// and that spend can no longer be resumed.
 pub trait SpendStore {
     /// Persist a pending spend. Overwrites any existing entry for the same ID.
     fn save(&self, spend: &PendingSpend) -> Result<()>;
