@@ -660,6 +660,98 @@ async fn definitive_rejection_on_resume_keeps_the_record() {
     assert_eq!(kept.token, "orig");
 }
 
+/// A resubmit sent before arkd has recorded the accepted submit is answered
+/// with `VTXO_ALREADY_SPENT`, not "duplicated offchain tx". The indexer tells
+/// whether the spender is our own transaction.
+#[tokio::test]
+async fn a_resubmit_answered_already_spent_is_recovered_from_the_indexer() {
+    let server = RefreshServer::start(Behavior::AcceptOneShot).await;
+    let client = connect(&server).await;
+    let store = temp_store();
+    let flaky = FlakyFinalizedWrite {
+        inner: &store,
+        failures: 2.into(),
+    };
+    run_spend(&client, &flaky, "trade", spend(&client))
+        .await
+        .unwrap_err();
+
+    let holding = RefreshServer::start(Behavior::AlreadySpentSubmit).await;
+    let client = connect(&holding).await;
+    let txid = client
+        .resume_pending_spend(&store, "trade")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(txid, spend(&client).txid());
+    assert_eq!(
+        store.load("trade").unwrap().unwrap().stage,
+        SpendStage::Finalized
+    );
+}
+
+/// On a first attempt nothing of ours can be at the server: the inputs were
+/// spent by someone else, and the indexer is not asked.
+#[tokio::test]
+async fn a_first_submit_answered_already_spent_is_a_rejection() {
+    let server = RefreshServer::start(Behavior::AlreadySpentSubmit).await;
+    let client = connect(&server).await;
+    let store = temp_store();
+
+    let error = run(&client, &store, "trade").await.unwrap_err();
+    assert!(
+        error.to_string().contains("rejected by server"),
+        "{error:#}"
+    );
+    assert!(store.load("trade").unwrap().is_none());
+    assert_eq!(server.finalize_requests.load(Ordering::SeqCst), 0);
+}
+
+/// The application built another transaction for the same escrow and gave it
+/// its own spend id, while the server had taken the first one. The new spend is
+/// a first attempt and is rejected; the first one is still recorded under its
+/// own id and resumes to its txid.
+#[tokio::test]
+async fn a_spend_under_a_new_id_is_rejected_and_the_earlier_one_still_resumes() {
+    let server = RefreshServer::start(Behavior::AcceptOneShot).await;
+    let client = connect(&server).await;
+    let store = temp_store();
+    let flaky = FlakyFinalizedWrite {
+        inner: &store,
+        failures: 2.into(),
+    };
+    run_spend(&client, &flaky, "first", spend(&client))
+        .await
+        .unwrap_err();
+
+    let holding = RefreshServer::start(Behavior::AlreadySpentSubmit).await;
+    let client = connect(&holding).await;
+    let other = spend_for_server(&client, DEPRECATED_SIGNER_SEED);
+    let error = run_spend(&client, &store, "second", other)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("rejected by server"),
+        "{error:#}"
+    );
+    assert!(store.load("second").unwrap().is_none());
+
+    assert_eq!(
+        store.load("first").unwrap().unwrap().stage,
+        SpendStage::Submitting
+    );
+    let txid = client
+        .resume_pending_spend(&store, "first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(txid, spend(&client).txid());
+    assert_eq!(
+        store.load("first").unwrap().unwrap().stage,
+        SpendStage::Finalized
+    );
+}
+
 #[tokio::test]
 async fn resume_pending_spend_finalizes_a_submitted_record_or_reports_none() {
     let server = RefreshServer::start(Behavior::AcceptSpend).await;

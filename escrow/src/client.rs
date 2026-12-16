@@ -132,6 +132,9 @@ impl EscrowClient {
     /// Connect to the Arkade server and fetch server info.
     pub async fn connect(&mut self) -> Result<server::Info> {
         // Ensure a TLS crypto provider is installed (needed for https:// URLs)
+        // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange;
+        // the other one, aws-lc-rs, needs a C toolchain in every build of the extension
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Self::run_with_timeout(self.timeout, "connecting to Arkade", self.grpc.connect())
             .await
@@ -866,7 +869,10 @@ impl EscrowClient {
             .await
         {
             Ok(res) => res,
-            Err(e) if Self::is_duplicate_submit(&e) => {
+            Err(e)
+                if Self::is_duplicate_submit(&e)
+                    || (!first_attempt && Self::is_already_spent(&e)) =>
+            {
                 // The server already holds this transaction: an earlier
                 // submit was accepted and its response never recorded. What
                 // that response carried is public in the indexer, so rebuild
@@ -1057,6 +1063,15 @@ impl EscrowClient {
         err.chain()
             .find_map(|cause| cause.downcast_ref::<tonic::Status>())
             .is_some_and(|status| status.message().contains("duplicated offchain tx"))
+    }
+
+    /// Whether `err` is arkd saying the inputs are spent. On a resubmit the
+    /// spender may be our own earlier submit, which arkd has accepted but not
+    /// recorded yet; the indexer tells the two apart.
+    fn is_already_spent(err: &anyhow::Error) -> bool {
+        err.chain()
+            .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+            .is_some_and(|status| status.message().contains("VTXO_ALREADY_SPENT"))
     }
 
     /// Rebuild the response of a submit the server accepted earlier from the

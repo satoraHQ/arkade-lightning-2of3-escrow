@@ -72,6 +72,8 @@ pub enum Behavior {
     /// Like `DuplicateSubmit`, but the indexer withholds the server's
     /// signatures on the checkpoints.
     DuplicateSubmitIndexerWithholds,
+    /// Like `DuplicateSubmit`, but `SubmitTx` answers `VTXO_ALREADY_SPENT`.
+    AlreadySpentSubmit,
     /// `SubmitTx` answers with gRPC `InvalidArgument`.
     RejectSubmit,
     /// `SubmitTx` echoes the PSBTs back without co-signing the ark tx.
@@ -266,6 +268,7 @@ impl RefreshServer {
                                     if matches!(
                                         behavior,
                                         Behavior::DuplicateSubmit
+                                            | Behavior::AlreadySpentSubmit
                                             | Behavior::DuplicateSubmitIndexerWithholds
                                     ) {
                                         let checkpoints =
@@ -275,7 +278,8 @@ impl RefreshServer {
                                             ACTIVE_SIGNER_SEED,
                                         )];
                                         txs.extend(match behavior {
-                                            Behavior::DuplicateSubmit => {
+                                            Behavior::DuplicateSubmit
+                                            | Behavior::AlreadySpentSubmit => {
                                                 cosign_checkpoints(checkpoints)
                                             }
                                             _ => checkpoints,
@@ -286,7 +290,12 @@ impl RefreshServer {
                                             .header("grpc-status", "3")
                                             .header(
                                                 "grpc-message",
-                                                "INVALID_ARK_PSBT (1): duplicated offchain tx abcd",
+                                                match behavior {
+                                                    Behavior::AlreadySpentSubmit => {
+                                                        "VTXO_ALREADY_SPENT: vtxo abcd:0 already spent"
+                                                    }
+                                                    _ => "INVALID_ARK_PSBT (1): duplicated offchain tx abcd",
+                                                },
                                             )
                                             .body(())
                                             .unwrap();

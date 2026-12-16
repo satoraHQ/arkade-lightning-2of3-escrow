@@ -287,6 +287,17 @@ the remaining arguments are ignored. The record carries a `stage` (`submitting`,
 the canonical co-signed ark tx (`server_signed_ark_tx`) and the fully-signed
 checkpoints.
 
+### Another transaction for the same escrow
+
+An `id` is bound to one ark transaction for good. An application that may build
+another transaction for the same escrow (the payout address changed, the swap
+it paid died) gives each transaction an `id` of its own and remembers the
+earlier ones. A spend under a new `id` is a first attempt: if the server had
+taken the earlier transaction, it is rejected with `VTXO_ALREADY_SPENT` and its
+record is cleared. The earlier spend is still recorded under its own `id`, and
+`resume_pending_spend` with that `id` returns its txid. Resuming is safe then,
+because a spent VTXO cannot be paid out a second time.
+
 Finalized records are **kept**: they are the parties' only evidence that the
 server committed to the payout. Prune them under your own retention policy with
 `remove(id)`. `get_escrow_vtxo_status` reports `pending_offchain` only for
@@ -319,7 +330,12 @@ What this does and does not recover:
 
 A custom store must:
 
-- Make `save(id, json)` durable before returning. The file store fsyncs.
+- Make `save(id, json)` durable before returning, and independent of the
+  caller: if the code that calls the gem runs inside a database transaction and
+  the store writes through the same connection, a rollback of that transaction
+  takes the record with it, and a spend the server took can no longer be
+  resumed. Write through a connection of the store's own. The file store
+  fsyncs.
 - Return the latest JSON from `load(id)`, or `nil`.
 - Optionally implement `remove_if(id, token) -> bool` as a single
   compare-and-delete (`DELETE ... WHERE id = ? AND (token = ? OR token IS NULL)`)
