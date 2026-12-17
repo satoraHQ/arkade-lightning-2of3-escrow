@@ -517,7 +517,10 @@ impl RbClient {
     /// The refresh deadline defaults to 120_000ms; 0 disables it.
     ///
     /// The store object must respond to:
-    /// - `save(id, json)` — persist a pending spend as JSON.
+    /// - `save(id, json)` — persist a pending spend as JSON. It must be
+    ///   committed when the call returns, whatever transaction the caller
+    ///   has open: a store on a database uses a connection of its own, so
+    ///   that a rollback of the caller does not take the record along.
     /// - `load(id) -> json|nil` — load a pending spend by ID.
     /// - `remove(id)` — delete a pending spend after finalization.
     ///
