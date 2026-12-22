@@ -264,6 +264,7 @@ impl EscrowClient {
             &virtual_txs,
             bitcoin,
             &operator_keys,
+            &[info.forfeit_pk.x_only_public_key().0],
         )
     }
 

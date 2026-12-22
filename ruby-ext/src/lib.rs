@@ -715,9 +715,12 @@ impl RbClient {
     /// the path itself. Once a transaction of the path is on Bitcoin, its outputs have to be
     /// passed in as well; the error names the ones missing.
     ///
-    /// Returns `[anchors, spends]`. `anchors` are the Bitcoin outputs (`"txid:vout"`) the VTXO
+    /// Returns `[anchors, spends, sweep_delays]`. `anchors` are the Bitcoin outputs (`"txid:vout"`) the VTXO
     /// stands on; the caller requires confirmations on those. `spends` is
     /// `[[outpoint, spender_txid], ...]` for every output on the VTXO's path, anchors included.
+    /// `sweep_delays` is `[[anchor, delay], ...]`: the BIP68 sequence number after which the
+    /// operator alone may sweep the anchor, for each anchor whose script proves it. An anchor
+    /// missing there has no proven delay.
     #[allow(clippy::type_complexity)]
     fn verify_escrow_vtxo(
         &self,
@@ -727,7 +730,7 @@ impl RbClient {
         l1_outputs: Vec<(String, u32, String, u64, Option<String>)>,
         height: u32,
         median_time_past: u32,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), Error> {
+    ) -> Result<(Vec<String>, Vec<(String, String)>, Vec<(String, u32)>), Error> {
         let outpoint: OutPoint = escrow_outpoint.parse().map_err(to_magnus_err)?;
         let client = self.inner.lock().map_err(to_magnus_err)?.clone();
         let network = client.server_info().map_err(to_magnus_err)?.network;
@@ -772,6 +775,10 @@ impl RbClient {
             path.spends
                 .iter()
                 .map(|(outpoint, spender)| (outpoint.to_string(), spender.to_string()))
+                .collect(),
+            path.sweep_delays
+                .iter()
+                .map(|(anchor, delay)| (anchor.to_string(), delay.to_consensus_u32()))
                 .collect(),
         ))
     }
