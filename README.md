@@ -154,9 +154,11 @@ l1_outputs = oldest[8].flat_map do |txid|
     [txid, vout, out.address, out.sats, out.spent_by]
   end
 end
-anchors, _spends = client.verify_escrow_vtxo(
+anchors, _spends, sweep_delays = client.verify_escrow_vtxo(
   contract, oldest[0], oldest[1], l1_outputs, bitcoin_tip.height, bitcoin_tip.median_time_past
 )
+# sweep_delays is [[anchor, delay], ...]: the BIP68 sequence number after which the operator alone
+# may sweep the anchor, proven from the anchor's script. An anchor missing there has none proven.
 raise "commitment not buried yet" unless anchors.all? { |outpoint| bitcoin_tx(outpoint.split(":").first).confirmations >= 1 }
 ark_tx_b64, checkpoint_b64s = client.build_release_for_outpoint(
   contract, oldest[0], buyer_dest_address, fee_outputs, "buyer_arbiter"

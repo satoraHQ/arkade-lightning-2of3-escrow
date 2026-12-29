@@ -16,8 +16,10 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use ark_core::VTXO_CONDITION_KEY;
+use ark_core::conversions::{from_musig_xonly, to_musig_pk};
+use ark_core::script::csv_sig_script;
 use ark_core::server::VtxoChains;
+use ark_core::{VTXO_CONDITION_KEY, VTXO_COSIGNER_PSBT_KEY, VTXO_TREE_EXPIRY_PSBT_KEY};
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::{Hash, hash160};
 use bitcoin::opcodes::all::{
@@ -27,7 +29,7 @@ use bitcoin::opcodes::all::{
 use bitcoin::script::Instruction;
 use bitcoin::secp256k1::{Message, Secp256k1, Verification};
 use bitcoin::sighash::{Prevouts, SighashCache};
-use bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bitcoin::taproot::{LeafVersion, TapLeafHash, TaprootBuilder};
 use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxOut, Txid, XOnlyPublicKey, psbt,
 };
@@ -70,6 +72,10 @@ pub struct ExitPath {
     pub anchors: Vec<OutPoint>,
     /// Each output the path spends, anchors included, with the path transaction spending it.
     pub spends: Vec<(OutPoint, Txid)>,
+    /// For each anchor whose script it could be proven from: the relative timelock after which
+    /// the operator alone may sweep it. An anchor missing here has a script that is not the
+    /// batch output the transaction spending it describes, so nothing is known of its sweep.
+    pub sweep_delays: Vec<(OutPoint, Sequence)>,
 }
 
 /// Check that the VTXO at `outpoint`, paying `amount` to `script`, descends from Bitcoin outputs.
@@ -79,9 +85,12 @@ pub struct ExitPath {
 /// `operator_keys` are the Arkade signer keys, current and deprecated: every VTXO spend on the
 /// path must be cosigned by one of them, as an offchain spend always is. Without that, the owner
 /// of a real VTXO could present a spend of it through the exit leaf alone and keep the VTXO.
+/// `sweep_keys` are the keys the operator may sweep a batch output with, see
+/// [`ExitPath::sweep_delays`].
 ///
 /// Returns the path's footing on Bitcoin, so the caller can require confirmations on exactly
 /// those.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_vtxo_chain(
     outpoint: OutPoint,
     script: &ScriptBuf,
@@ -90,6 +99,7 @@ pub fn verify_vtxo_chain(
     virtual_txs: &[Psbt],
     bitcoin: &BitcoinView,
     operator_keys: &[XOnlyPublicKey],
+    sweep_keys: &[XOnlyPublicKey],
 ) -> Result<ExitPath> {
     // The path is walked recursively, so its length is bounded before the indexer can make it
     // arbitrarily deep.
@@ -142,13 +152,14 @@ pub fn verify_vtxo_chain(
     let secp = Secp256k1::verification_only();
     let mut anchors = Vec::new();
     let mut spends = Vec::new();
+    let mut sweep_delays = Vec::new();
     let mut seen = HashSet::new();
 
     for txid in &branch {
         let psbt = branch_txs[txid];
         let mut prevouts = Vec::with_capacity(psbt.unsigned_tx.input.len());
 
-        for input in &psbt.unsigned_tx.input {
+        for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
             let spent = input.previous_output;
             // Bitcoin spends an output once: not twice in one transaction, and not in two
             // transactions of the same path.
@@ -157,13 +168,19 @@ pub fn verify_vtxo_chain(
                 "{txid} spends {spent}, which the path already spends"
             );
             spends.push((spent, *txid));
-            let prevout = match branch_txs.get(&spent.txid) {
-                Some(parent) => parent.unsigned_tx.output.get(spent.vout as usize).cloned(),
-                None => {
-                    anchors.push(spent);
-                    bitcoin.outputs.get(&spent).map(|o| o.txout.clone())
-                }
-            };
+            let prevout =
+                match branch_txs.get(&spent.txid) {
+                    Some(parent) => parent.unsigned_tx.output.get(spent.vout as usize).cloned(),
+                    None => {
+                        anchors.push(spent);
+                        let output = bitcoin.outputs.get(&spent).map(|o| o.txout.clone());
+                        let delay = output.as_ref().zip(psbt.inputs.get(index)).and_then(
+                            |(output, input)| proven_sweep_delay(&secp, input, output, sweep_keys),
+                        );
+                        sweep_delays.extend(delay.map(|delay| (spent, delay)));
+                        output
+                    }
+                };
             prevouts.push(prevout.with_context(|| {
                 format!("{txid} spends {spent}, which is neither on the VTXO's path nor a Bitcoin output")
             })?);
@@ -195,7 +212,86 @@ pub fn verify_vtxo_chain(
     anchors.sort();
     anchors.dedup();
 
-    Ok(ExitPath { anchors, spends })
+    Ok(ExitPath {
+        anchors,
+        spends,
+        sweep_delays,
+    })
+}
+
+/// The relative timelock after which a key of `sweep_keys` alone may spend the batch output
+/// `output`, `None` unless it is proven.
+///
+/// The tree transaction spending a batch output names, in its PSBT input, the cosigners of the
+/// output and the expiry of the batch. Those are the indexer's word. What proves them is the
+/// output's script, read from Bitcoin: it commits to the cosigners' aggregate key and to a single
+/// leaf, the sweep after the expiry. Another expiry, cosigner or sweep key gives another script.
+fn proven_sweep_delay<C: Verification>(
+    secp: &Secp256k1<C>,
+    input: &psbt::Input,
+    output: &TxOut,
+    sweep_keys: &[XOnlyPublicKey],
+) -> Option<Sequence> {
+    let delay = input
+        .unknown
+        .iter()
+        .find(|(key, _)| key.key == VTXO_TREE_EXPIRY_PSBT_KEY)
+        .and_then(|(_, value)| sequence_from_script_num(value))?;
+
+    let mut cosigners = input
+        .unknown
+        .iter()
+        .filter(|(key, _)| key.key.starts_with(&VTXO_COSIGNER_PSBT_KEY))
+        .map(|(_, value)| bitcoin::PublicKey::from_slice(value).map(|key| key.inner))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    cosigners.sort_by_key(|key| key.serialize());
+    cosigners.dedup();
+
+    // The operator does not aggregate a single cosigner: its key is the internal key as it is.
+    let internal_key = match cosigners.as_slice() {
+        [] => return None,
+        [cosigner] => cosigner.x_only_public_key().0,
+        cosigners => {
+            let cosigners = cosigners
+                .iter()
+                .map(|key| to_musig_pk(*key))
+                .collect::<Vec<_>>();
+            let aggregated = musig::musig::KeyAggCache::new(&cosigners.iter().collect::<Vec<_>>());
+            from_musig_xonly(aggregated.agg_pk())
+        }
+    };
+
+    sweep_keys
+        .iter()
+        .any(|sweep_key| {
+            TaprootBuilder::new()
+                .add_leaf(0, csv_sig_script(delay, *sweep_key))
+                .ok()
+                .and_then(|builder| builder.finalize(secp, internal_key).ok())
+                .is_some_and(|info| {
+                    ScriptBuf::new_p2tr_tweaked(info.output_key()) == output.script_pubkey
+                })
+        })
+        .then_some(delay)
+}
+
+/// A BIP68 sequence number as the operator writes it into a PSBT field: a script number, that is
+/// little-endian with no more bytes than it needs and a zero byte after a set top bit.
+fn sequence_from_script_num(bytes: &[u8]) -> Option<Sequence> {
+    let negative = |number: &[u8]| number.last().is_some_and(|byte| byte & 0x80 != 0);
+    let number = match bytes {
+        [number @ .., 0] if negative(number) => number,
+        number if !negative(number) => number,
+        _ => return None,
+    };
+    if number.is_empty() || number.len() > 4 {
+        return None;
+    }
+
+    let mut le = [0; 4];
+    le[..number.len()].copy_from_slice(number);
+    Some(Sequence::from_consensus(u32::from_le_bytes(le)))
 }
 
 /// The sum of the outputs' values, `None` if it does not fit: a sum that wrapped around would let
@@ -693,6 +789,7 @@ mod tests {
                     median_time_past: TIP_TIME,
                 },
                 operator_keys,
+                &[],
             )
         }
     }
@@ -1040,6 +1137,7 @@ mod tests {
                 median_time_past: TIP_TIME,
             },
             &fixture.operator_keys(),
+            &[],
         );
 
         assert_rejected(result, "more than");
@@ -1271,5 +1369,137 @@ mod tests {
         let result = fixture.verify_with(&fixture.txs(), &unrolled(&fixture, vtxo));
 
         assert_rejected(result, "is needed");
+    }
+
+    /// A batch output as the operator builds it: the cosigners' key, tweaked with the sweep leaf.
+    fn batch_output(
+        internal_key: XOnlyPublicKey,
+        delay: Sequence,
+        sweep_key: XOnlyPublicKey,
+    ) -> TxOut {
+        let info = TaprootBuilder::new()
+            .add_leaf(0, csv_sig_script(delay, sweep_key))
+            .unwrap()
+            .finalize(&Secp256k1::new(), internal_key)
+            .unwrap();
+
+        TxOut {
+            value: VALUE,
+            script_pubkey: ScriptBuf::new_p2tr_tweaked(info.output_key()),
+        }
+    }
+
+    /// The PSBT input of the tree transaction spending a batch output, as the operator fills it.
+    fn tree_input(cosigners: &[&Keypair], expiry: &[u8]) -> psbt::Input {
+        let mut input = psbt::Input::default();
+        for (index, cosigner) in cosigners.iter().enumerate() {
+            let mut key = VTXO_COSIGNER_PSBT_KEY.to_vec();
+            key.extend((index as u32).to_be_bytes());
+            input.unknown.insert(
+                psbt::raw::Key {
+                    type_value: 222,
+                    key,
+                },
+                cosigner.public_key().serialize().to_vec(),
+            );
+        }
+        input.unknown.insert(
+            psbt::raw::Key {
+                type_value: 222,
+                key: VTXO_TREE_EXPIRY_PSBT_KEY.to_vec(),
+            },
+            expiry.to_vec(),
+        );
+        input
+    }
+
+    // 604672 seconds, the operator's default, as a BIP68 sequence: the time flag and 1181 units.
+    const WEEK: Sequence = Sequence(0x0040_049d);
+    const WEEK_BYTES: [u8; 3] = [0x9d, 0x04, 0x40];
+
+    #[test]
+    fn proves_the_sweep_delay_of_a_batch_output_with_one_cosigner() {
+        let secp = Secp256k1::new();
+        let [cosigner, sweeper] =
+            std::array::from_fn(|_| Keypair::new(&secp, &mut rand::thread_rng()));
+        let sweep_key = sweeper.x_only_public_key().0;
+        let output = batch_output(cosigner.x_only_public_key().0, WEEK, sweep_key);
+        let input = tree_input(&[&cosigner], &WEEK_BYTES);
+
+        assert_eq!(
+            proven_sweep_delay(&secp, &input, &output, &[sweep_key]),
+            Some(WEEK)
+        );
+    }
+
+    #[test]
+    fn proves_the_sweep_delay_of_a_batch_output_with_aggregated_cosigners() {
+        let secp = Secp256k1::new();
+        let [first, second, sweeper] =
+            std::array::from_fn(|_| Keypair::new(&secp, &mut rand::thread_rng()));
+        let sweep_key = sweeper.x_only_public_key().0;
+        let mut cosigners = [
+            to_musig_pk(first.public_key()),
+            to_musig_pk(second.public_key()),
+        ];
+        cosigners.sort_by_key(|key| key.serialize());
+        let aggregated = musig::musig::KeyAggCache::new(&cosigners.iter().collect::<Vec<_>>());
+        let output = batch_output(from_musig_xonly(aggregated.agg_pk()), WEEK, sweep_key);
+
+        // the order of the fields does not matter: the keys are sorted before they are aggregated
+        for cosigners in [[&first, &second], [&second, &first]] {
+            let input = tree_input(&cosigners, &WEEK_BYTES);
+            assert_eq!(
+                proven_sweep_delay(&secp, &input, &output, &[sweep_key]),
+                Some(WEEK)
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_take_a_sweep_delay_the_script_does_not_commit_to() {
+        let secp = Secp256k1::new();
+        let [cosigner, sweeper, stranger] =
+            std::array::from_fn(|_| Keypair::new(&secp, &mut rand::thread_rng()));
+        let sweep_key = sweeper.x_only_public_key().0;
+        let output = batch_output(cosigner.x_only_public_key().0, WEEK, sweep_key);
+        let honest = tree_input(&[&cosigner], &WEEK_BYTES);
+
+        // another expiry
+        let longer = tree_input(&[&cosigner], &[0x9e, 0x04, 0x40]);
+        assert_eq!(
+            proven_sweep_delay(&secp, &longer, &output, &[sweep_key]),
+            None
+        );
+        // another cosigner
+        let other = tree_input(&[&stranger], &WEEK_BYTES);
+        assert_eq!(
+            proven_sweep_delay(&secp, &other, &output, &[sweep_key]),
+            None
+        );
+        // another sweep key
+        let stranger_key = stranger.x_only_public_key().0;
+        assert_eq!(
+            proven_sweep_delay(&secp, &honest, &output, &[stranger_key]),
+            None
+        );
+        // no fields at all
+        let bare = psbt::Input::default();
+        assert_eq!(
+            proven_sweep_delay(&secp, &bare, &output, &[sweep_key]),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_a_sequence_as_a_script_number() {
+        assert_eq!(sequence_from_script_num(&WEEK_BYTES), Some(WEEK));
+        assert_eq!(sequence_from_script_num(&[0x90]), None);
+        assert_eq!(
+            sequence_from_script_num(&[0x90, 0x00]),
+            Some(Sequence(0x90))
+        );
+        assert_eq!(sequence_from_script_num(&[]), None);
+        assert_eq!(sequence_from_script_num(&[1, 2, 3, 4, 5]), None);
     }
 }
